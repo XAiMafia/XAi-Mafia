@@ -1,0 +1,8 @@
+{
+  "name": "Remix: Script Splitter Pro",
+  "description": "Professional script splitting tool for content creators and voiceover artists. Supports Docx, TXT, and various splitting methods with clean exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
