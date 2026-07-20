@@ -1,0 +1,150 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate required secrets
+        shell: powershell
+        run: |
+          if ([string]::IsNullOrWhiteSpace("${{ secrets.TAILSCALE_AUTH_KEY }}")) {
+            Write-Error "Missing secret: TAILSCALE_AUTH_KEY"
+            exit 1
+          }
+
+          if ([string]::IsNullOrWhiteSpace("${{ secrets.RDP_PASSWORD }}")) {
+            Write-Error "Missing secret: RDP_PASSWORD"
+            exit 1
+          }
+
+          if ("${{ secrets.RDP_PASSWORD }}".Length -lt 12) {
+            Write-Error "RDP_PASSWORD must be at least 12 characters long"
+            exit 1
+          }
+
+      - name: Configure secure RDP settings
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 2 -Force
+
+          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          Remove-NetFirewallRule -DisplayName "RDP-Tailscale-Only" -ErrorAction SilentlyContinue
+
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale-Only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress 100.64.0.0/10 `
+            -Profile Any
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP user
+        shell: powershell
+        run: |
+          $password = "${{ secrets.RDP_PASSWORD }}"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "RDP" -Password $securePass
+          } else {
+            New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
+          Write-Host "RDP user created. Use username: RDP"
+          Write-Host "Password: use your GitHub secret RDP_PASSWORD"
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale connection
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 20; $i++) {
+            $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+            if (-not [string]::IsNullOrWhiteSpace($tsIP)) {
+              break
+            }
+            Start-Sleep -Seconds 5
+          }
+
+          if ([string]::IsNullOrWhiteSpace($tsIP)) {
+            Write-Error "Tailscale IP not assigned."
+            exit 1
+          }
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $tsIP"
+
+      - name: Verify RDP accessibility
+        shell: powershell
+        run: |
+          Write-Host "Testing RDP on Tailscale IP: $env:TAILSCALE_IP"
+
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+            Write-Error "TCP connection to RDP port 3389 failed."
+            exit 1
+          }
+
+          Write-Host "RDP TCP connectivity successful."
+
+      - name: Create output folder
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path "C:\Users\RDP\Desktop\outputs" -Force | Out-Null
+          Write-Host "Save files you want to keep in: C:\Users\RDP\Desktop\outputs"
+
+      - name: Maintain connection
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: your GitHub secret RDP_PASSWORD"
+          Write-Host "Save important files in: C:\Users\RDP\Desktop\outputs"
+          Write-Host "=================="
+          Write-Host ""
+
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP Active"
+            Start-Sleep -Seconds 300
+          }
+
+      - name: Upload saved files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-output
+          path: C:\Users\RDP\Desktop\outputs
+          if-no-files-found: ignore
